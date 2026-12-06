@@ -21,6 +21,9 @@ CATEGORY_BY_CLASS = {
     7: "truck",
 }
 
+DUPLICATE_IOU_THRESHOLD = 0.85
+DUPLICATE_CONTAINMENT_THRESHOLD = 0.90
+
 
 def clean_detection(identity, class_id, xyxy, confidence, width, height):
     """Validate and clip one tracker result before geometry/JSON processing."""
@@ -46,6 +49,89 @@ def clean_detection(identity, class_id, xyxy, confidence, width, height):
     if x2 <= x1 or y2 <= y1:
         return None
     return identity, class_id, (x1, y1, x2, y2), min(1.0, max(0.0, confidence))
+
+
+def _box_overlap(first, second):
+    """Return IoU and the intersection share of the smaller bounding box."""
+    ax1, ay1, ax2, ay2 = first
+    bx1, by1, bx2, by2 = second
+    width = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+    height = max(0.0, min(ay2, by2) - max(ay1, by1))
+    intersection = width * height
+    if intersection <= 0:
+        return 0.0, 0.0
+    first_area = (ax2 - ax1) * (ay2 - ay1)
+    second_area = (bx2 - bx1) * (by2 - by1)
+    union = first_area + second_area - intersection
+    return intersection / union, intersection / min(first_area, second_area)
+
+
+class DuplicateTrackFilter:
+    """Suppress near-identical same-class tracks and retain one stable identity.
+
+    YOLO normally applies NMS before ByteTrack, but noisy footage can still
+    produce two tracker IDs for one object. Once that pair is observed with a
+    very strong overlap, the younger ID remains an alias of the older one on
+    later frames. This prevents automatic counting from accepting both IDs.
+    """
+
+    def __init__(self, iou_threshold=DUPLICATE_IOU_THRESHOLD,
+                 containment_threshold=DUPLICATE_CONTAINMENT_THRESHOLD):
+        self.iou_threshold = float(iou_threshold)
+        self.containment_threshold = float(containment_threshold)
+        self.aliases = {}
+        self.ranks = {}
+        self.suppressed = 0
+        self._next_rank = 0
+
+    def canonical(self, identity):
+        trail = []
+        while identity in self.aliases:
+            trail.append(identity)
+            identity = self.aliases[identity]
+        for alias in trail:
+            self.aliases[alias] = identity
+        return identity
+
+    def _rank(self, identity):
+        identity = self.canonical(identity)
+        if identity not in self.ranks:
+            self.ranks[identity] = self._next_rank
+            self._next_rank += 1
+        return self.ranks[identity]
+
+    def _duplicates(self, first, second):
+        iou, containment = _box_overlap(first, second)
+        return (iou >= self.iou_threshold
+                or containment >= self.containment_threshold)
+
+    def process(self, detections):
+        detections = list(detections)
+        # Preserve the tracker output order. The first observed identity is
+        # canonical; existing identities retain their older rank even if a
+        # duplicate is temporarily more confident.
+        new = [item for item in detections
+               if self.canonical(item[0]) not in self.ranks]
+        for item in new:
+            self._rank(item[0])
+        ordered = sorted(detections,
+                         key=lambda item: (self._rank(item[0]), -item[3], item[0]))
+        kept = []
+        for raw_identity, class_id, box, confidence in ordered:
+            identity = self.canonical(raw_identity)
+            match = next((index for index, item in enumerate(kept)
+                          if item[0] == identity
+                          or (item[1] == class_id and self._duplicates(item[2], box))), None)
+            if match is None:
+                kept.append((identity, class_id, box, confidence))
+                continue
+            canonical, kept_class, _kept_box, kept_confidence = kept[match]
+            if identity != canonical:
+                self.aliases[identity] = canonical
+                self.suppressed += 1
+            if confidence > kept_confidence:
+                kept[match] = (canonical, kept_class, box, confidence)
+        return kept
 
 
 def now():
@@ -125,6 +211,7 @@ def _run_local(job):
     total = max(video["duration"] or 0, 0.001)
     diagnostics = ROOT / "runs" / job["id"]
     diagnostics.mkdir(parents=True, exist_ok=True)
+    duplicate_filter = DuplicateTrackFilter()
     seen_tracks = set()
     track_paths = {}
     last_update = 0.0
@@ -203,7 +290,7 @@ def _run_local(job):
                 if previous is None or item[3] > previous[3]:
                     cleaned[item[0]] = item
             objects = []
-            for identity, class_id, xyxy, confidence in cleaned.values():
+            for identity, class_id, xyxy, confidence in duplicate_filter.process(cleaned.values()):
                 category = CATEGORY_BY_CLASS[class_id]
                 x1, y1, x2, y2 = xyxy
                 anchor = ((x1 + x2) / (2 * frame.width), y2 / frame.height)
@@ -269,6 +356,7 @@ def _run_local(job):
                    "inference_fps": processed_frames / elapsed, "runtime": settings,
                    "lighting": lighting.mode, "enhanced_frames": lighting.enhanced_frames,
                    "night_model": configuration.get("night_model"),
+                   "suppressed_duplicate_tracks": duplicate_filter.suppressed,
                    "effective_sample_fps": effective_fps}
     for name, data in (("detections-index.json", frame_index), ("tracks.json", track_paths),
                        ("clusters.json", cluster_tracks(track_paths)), ("performance.json", performance)):
@@ -285,6 +373,8 @@ def _run_local(job):
         db.execute("UPDATE runs SET status='completed',progress=1,finished_at=?,message=? WHERE id=?",
                    (now(), f"Треков: {len(seen_tracks)}; кандидатов: {count}; "
                     f"кадров: {processed_frames}/{decoded_frames}; обработано за {elapsed:.0f} с"
+                    + (f"; подавлено дублей: {duplicate_filter.suppressed}"
+                       if duplicate_filter.suppressed else "")
                     + (f"; частота: до {effective_fps:g} кадр/с" if sampler else ""), job["id"]))
 
 
